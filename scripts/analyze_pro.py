@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-takumi-youtube-edit / コア解析（clbs-youtube-edit analyze_pro.py の後継・日本語専用）
+clbs-youtube-edit / コア解析（日本語エンジン。英語は --language en で *_legacy.py へ委譲）
 
 改善点（旧スキルからの差分）:
  1) 全カット境界をフレームグリッドに量子化し、seg_bounds をフレーム数の累積から算出。
@@ -9,8 +9,8 @@ takumi-youtube-edit / コア解析（clbs-youtube-edit analyze_pro.py の後継�
  2) テロップカードは 文（。！？）> 節（、）> BudouX文節 の階層で分割。
     節の途中でカードを割らない（節が3行以上になる場合のみ例外）。
     BudouXには句読点で割った後の節単位テキストを渡す（run-on長文を渡さない）。
- 3) 禁則辞書 no_break_words.txt（skill assets / _factory / プロジェクト直下の和集合）で
-    「ゼロポイントフィールド」等の固有語が行・カードで泣き別れるのを防ぐ。
+ 3) 禁則辞書 no_break_words.txt（skill assets / プロジェクト直下 / CLBS_NO_BREAK_FILE の和集合）で
+    「マインドフルネス」等の固有語が行・カードで泣き別れるのを防ぐ。
  4) stable-ts 強制アライメント（台本既知の強みを活用）。無ければ Whisper+difflib に
     フォールバック。--timestamps-json（HeyGen TTS等）も従来通り使用可。
  5) --telop-lead 既定 0.0（強制アライメント前提。旧0.12はWhisper遅れの経験的補正だった）。
@@ -40,13 +40,68 @@ FPS = 30.0  # main() で ffprobe 実測値に置換
 
 HEADING_RE = re.compile(r"[\[【]\s*見出し\s*[:：]\s*(.+?)\s*[\]】]")
 TAG_RE = re.compile(
-    r"[\[【]\s*(スライド|ピクチャー|ピクチャ|Bロール|ビーロール|ボード|Board|カムリターン)\s*(\d+)?\s*[\]】]",
+    r"[\[【]\s*(スライド|ピクチャー|ピクチャ|モーション|Motion|Bロール|ビーロール|ボード|Board|カムリターン)\s*(\d+)?\s*[\]】]",
 )
 BREAK_RE = re.compile(r"<\s*break\b[^>]*>", re.I)
-PAUSE_OLD_RE = re.compile(r"<#[\d.]+#>")
+PAUSE_OLD_RE = re.compile(r"<#[\d.]+#>|\[\s*long\s*pause\s*\]", re.I)   # [long pause] がテロップに「longpause」と出る不具合の対策
 
 CLAUSE_PUNCT = "、，,"
 SENT_PUNCT = "。．！？!?"
+# 正規化で消えるがテロップには出す記号（ギリシャ文字・斜線・%）と、直前/直後の文字と同時に出す記号（「時々」の々・中点・「」）
+TELOP_KEEP_SYMBOLS = set("ψφθπμλσΔΩ/／%％")
+TELOP_ATTACH_PREV = set("々・」』")   # 直前の文字と同じ時刻で出す
+TELOP_ATTACH_NEXT = set("「『")       # 次の文字と同じ時刻で出す
+COUNTERS = set("件人日年歳秒分時%％倍回本組個点位万億千百世週")
+
+
+def _env(name: str, default: str = "") -> str:
+    """環境変数 CLBS_<name>。旧名 TAKUMI_<name> も後方互換で読む。"""
+    return os.environ.get("CLBS_" + name, os.environ.get("TAKUMI_" + name, default))
+
+
+def telop_forbidden(text: str) -> set[int]:
+    """テロップの改行・カード切替をしてはいけない位置（text[p-1] と text[p] の間 = p）。絶対に起こさない位置:
+    数字の途中（8,000・12,000件）／数字と助数詞の間／「という」の途中／英単語の途中／カタカナ名＋大学・研究所（デューク大学）／
+    「の直後・」の直前・々の直前・中点の前後・空白の直前。"""
+    f: set[int] = set()
+    for m in re.finditer(r"[0-9０-９][0-9０-９,，.．]*[0-9０-９]", text):
+        f.update(range(m.start() + 1, m.end()))
+    for m in re.finditer(r"[0-9０-９]", text):
+        if m.end() < len(text) and text[m.end()] in COUNTERS:
+            f.add(m.end())
+    for m in re.finditer(r"という|[A-Za-z]+(?: [A-Za-z]+)*|[ァ-ヴー・]+(?:大学院|大学|研究所)", text):   # 英語名は空白を含めて一続き（Psychological Science）
+        f.update(range(m.start() + 1, m.end()))
+    for i, ch in enumerate(text):
+        if ch in TELOP_ATTACH_NEXT:
+            f.add(i + 1)
+        if ch in TELOP_ATTACH_PREV or ch == " ":
+            f.add(i)
+        if ch == "・":
+            f.add(i + 1)
+    # カタカナの名前を途中で割らない（「ネイサン・ロー｜ゼン」型）。読点を消してつながった長い列（9文字以上）は対象外
+    for m in re.finditer(r"[ァ-ヴー]{2,8}", text):
+        if (m.start() == 0 or not re.match(r"[ァ-ヴー]", text[m.start()-1])) and (m.end() == len(text) or not re.match(r"[ァ-ヴー]", text[m.end()])):
+            f.update(range(m.start() + 1, m.end()))
+    return {p for p in f if 0 < p < len(text)}
+
+
+def merge_tokens_at(toks: list[str], forbidden: set[int]) -> list[str]:
+    """forbidden 位置に落ちるトークン境界をなくす（前後のトークンを結合）。"""
+    if not forbidden or len(toks) <= 1:
+        return toks
+    out: list[str] = []
+    cur = ""
+    off = 0
+    for tk in toks:
+        cur += tk
+        off += len(tk)
+        if off in forbidden:
+            continue
+        out.append(cur)
+        cur = ""
+    if cur:
+        out.append(cur)
+    return out
 
 
 def find_ffmpeg() -> str:
@@ -135,7 +190,7 @@ def strip_markup(text: str) -> str:
 
 @dataclass
 class VisualEvent:
-    type: str            # heading|slide|picture|broll|board|cam_return
+    type: str            # heading|slide|picture|motion|broll|board|cam_return
     number: int | None
     text: str
     label: str
@@ -163,7 +218,7 @@ def parse_script(script_path: Path) -> tuple[str, list[VisualEvent]]:
     raw = strip_markup(raw)
     combined = re.compile(
         r"(?P<heading>[\[【]\s*見出し\s*[:：]\s*(?P<htext>.+?)\s*[\]】])"
-        r"|(?P<tag>[\[【]\s*(?P<ttype>スライド|ピクチャー|ピクチャ|Bロール|ビーロール|ボード|Board|カムリターン)\s*(?P<tnum>\d+)?\s*[\]】])"
+        r"|(?P<tag>[\[【]\s*(?P<ttype>スライド|ピクチャー|ピクチャ|モーション|Motion|Bロール|ビーロール|ボード|Board|カムリターン)\s*(?P<tnum>\d+)?\s*[\]】])"
     )
     speech_parts: list[str] = []
     events: list[VisualEvent] = []
@@ -178,6 +233,7 @@ def parse_script(script_path: Path) -> tuple[str, list[VisualEvent]]:
             t = m.group("ttype")
             typ = {
                 "スライド": "slide", "ピクチャー": "picture", "ピクチャ": "picture",
+                "モーション": "motion", "Motion": "motion",
                 "Bロール": "broll", "ビーロール": "broll",
                 "ボード": "board", "Board": "board", "カムリターン": "cam_return",
             }[t]
@@ -187,7 +243,7 @@ def parse_script(script_path: Path) -> tuple[str, list[VisualEvent]]:
     speech_parts.append(raw[cursor:])
     speech_text = "".join(speech_parts)
 
-    counters = {"slide": 0, "picture": 0, "broll": 0, "board": 0}
+    counters = {"slide": 0, "picture": 0, "motion": 0, "broll": 0, "board": 0}
     for e in events:
         if e.type in counters:
             counters[e.type] += 1
@@ -215,16 +271,17 @@ def detect_silences(ffmpeg: str, path: Path, noise_db: float, min_d: float) -> l
 
 def build_jetcut(silences: list[tuple[float, float]], total: float,
                  keep_tail: float, keep_lead: float, min_cut: float,
-                 forced: list[tuple[float, float]] | None = None
+                 forced: list[tuple[float, float]] | None = None, tail_for=None
                  ) -> tuple[list[tuple[float, float]], list[dict], list[float], float]:
     """沈黙を非対称に残して切る。全境界をフレームグリッドへ量子化（改善点1）。
     forced: keep_tail/keep_lead を適用しない強制カット区間（--extra-cuts 由来）。
+    tail_for: 沈黙の開始時刻→残す余韻秒を返す関数（--keep-tail-mid 用。None=一律 keep_tail）。
     戻り値: removed, kept, seg_bounds(jetcutタイムライン・フレーム数累積), total_jc"""
     removed: list[tuple[float, float]] = []
     for s, e in silences:
         if e - s < min_cut:
             continue
-        rs = qframe(s + keep_tail)
+        rs = qframe(s + (tail_for(s) if tail_for else keep_tail))
         re_ = qframe(e - keep_lead)
         if re_ - rs >= 1.0 / FPS - 1e-6:
             removed.append((rs, re_))
@@ -322,7 +379,7 @@ def find_untranscribed_gaps(words: list[dict], silences: list[tuple[float, float
                             total: float) -> list[tuple[float, float, int]]:
     """語タイミング列の無転写ギャップのうち、検出済み沈黙で説明できないものを返す。
     Fish音声の部分置換つなぎ目（スプライス）でVADがnonspeech誤判定すると、
-    発話があるのに語が付かない大穴が空く（シュレ猫回: 630s以降に11〜38s）。
+    発話があるのに語が付かない大穴が空く（長尺回で630s以降に11〜38sの穴が空いた実例あり）。
     戻り値: [(gap_start, gap_end, idx)] idx=ギャップ直後の語インデックス。"""
     cand: list[tuple[float, float, int]] = []
     prev = 0.0
@@ -392,6 +449,8 @@ def align_stable_ts(ffmpeg: str, video: Path, speech_text: str, out_json: Path,
     try:
         model = stable_whisper.load_model(model_name)
         text = re.sub(r"[ \t]+", " ", speech_text).strip()
+        # 括弧は時刻合わせに要らない（『』の強調を増やした台本で stable-ts の区切りが細かくなり、区間の失敗と数秒のずれが出た）
+        text = re.sub(r"[『』「」“”\"]", "", text)
         data = model.align(str(wav), text, language="ja").to_dict()
         last_cut = -1.0
         for attempt in range(ALIGN_MAX_REPAIR + 1):
@@ -592,16 +651,11 @@ NO_BREAK_WORDS: list[str] = []
 
 
 def load_no_break_words(pdir: Path) -> list[str]:
-    """skill assets → _factory（プロジェクトの親を遡って探索）→ プロジェクト直下 の和集合。"""
+    """skill assets → プロジェクト直下 no_break_words.txt → 環境変数 CLBS_NO_BREAK_FILE の和集合。
+    （旧名 TAKUMI_NO_BREAK_FILE も後方互換で読む）"""
     words: set[str] = set()
-    paths = [SKILL_DIR / "assets" / "no_break_words.txt"]
-    for parent in [pdir, *pdir.parents]:
-        cand = parent / "_factory" / "no_break_words.txt"
-        if cand.exists():
-            paths.append(cand)
-            break
-    paths.append(pdir / "no_break_words.txt")
-    env = os.environ.get("TAKUMI_NO_BREAK_FILE")
+    paths = [SKILL_DIR / "assets" / "no_break_words.txt", pdir / "no_break_words.txt"]
+    env = _env("NO_BREAK_FILE")
     if env:
         paths.append(Path(env))
     for p in paths:
@@ -666,20 +720,105 @@ def _budoux_parse(sentence: str) -> list[str]:
 MAX_LINE_CHARS = 17
 ORPHAN_MIN = 4       # 最終行がこれ未満だと孤児行ペナルティ
 ORPHAN_PENALTY = 60
+LINE_END_NO_PENALTY = 30.0  # 「情報の／側に」型（行の長さ5文字ぶん程度の重み）
+BOUND_NOUN_HEAD = ("側", "中", "上", "下", "外", "内", "間", "前", "後", "方", "先", "奥", "隣", "横", "裏", "表", "周り", "一部", "ほう")  # 「〜の」の直後に来ると前の語と切り離せない名詞
+LINE_IN_QUOTE_PENALTY = 60.0  # 括弧の中での改行
+LINE_END_NO_GENERAL = 60.0   # 行末が「の」（名詞の前で切れる）。「性格の／違いだと」は不自然
+LINE_END_ADNOMINAL = ("同じ", "この", "その", "あの", "どの", "大きな", "小さな")  # 後ろの名詞と泣き別れる行末（「同じ／構造」）
+
+# 文字レベルフォールバック用（トークンが行長を超えるときだけ使う）
+KINSOKU_LINE_HEAD = set("ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶーゝゞヽヾ々〜")
+PARTICLE_HEAD = set("のがをにはでとへやも")
+PARTICLE_PREV = set("をはがへ")  # この直後で切るのも自然（を格・は題・が格）
+PARTICLE_PREV2 = {"だけ", "など", "まで", "から", "より", "ほど", "くらい", "ぐらい"}
+# 語中で泣き別れさせない機能語連鎖（BudouXが長大チャンクを返した時の再分割専用。
+# 共有の禁則辞書 no_break_words とは別で、トークンDP経路には影響しない）
+AUX_NO_BREAK = ["かもしれない", "かもしれません", "ということ", "というのは",
+                "んですよね", "ですよね", "んです", "なんです"]
+BREAK_AT_PARTICLE = 300.0   # トークン内でも助詞の直前は比較的自然
+BREAK_IN_TOKEN = 600.0      # トークン内の任意位置（最後の手段）
+BREAK_FORBIDDEN = 1e6       # 禁則辞書の語内・行頭禁則（数学的に不可避な時のみ）
+
+
+def vw(s: str) -> float:
+    """テロップの見た目の幅（半角英数・空白=0.5、全角=1.0）。qa_sync の _vis_len と同じ数え方（英語の雑誌名対策）。"""
+    return sum(0.5 if ord(ch) < 0x3000 and ch != "\u3000" else 1.0 for ch in s)
+
+
+def _dp_lines_chars(text: str, toks: list[str], mc: int) -> list[str]:
+    """文字レベルDP。トークン（BudouX+辞書マージ）が mc を超えて
+    トークン境界だけでは行長を守れないケースの受け皿。
+    行長 ≤ mc をハード制約とし、ブレーク位置の質はコスト序列で担保する。"""
+    n = len(text)
+    tok_bounds: set[int] = set()
+    off = 0
+    for t in toks[:-1]:
+        off += len(t)
+        tok_bounds.add(off)
+    forbidden: set[int] = set()
+    for w in list(NO_BREAK_WORDS) + AUX_NO_BREAK:
+        start = 0
+        while True:
+            i = text.find(w, start)
+            if i < 0:
+                break
+            forbidden.update(range(i + 1, i + len(w)))
+            start = i + 1
+    forbidden |= telop_forbidden(text)
+
+    def break_penalty(pos: int) -> float:
+        if pos in tok_bounds:
+            return 0.0
+        if pos in forbidden or text[pos] in KINSOKU_LINE_HEAD:
+            return BREAK_FORBIDDEN
+        if text[pos] in PARTICLE_HEAD:
+            return BREAK_AT_PARTICLE
+        if text[pos - 2:pos] in PARTICLE_PREV2 or text[pos - 1] in PARTICLE_PREV:
+            return BREAK_AT_PARTICLE
+        return BREAK_IN_TOKEN
+
+    INF = float("inf")
+    dp = [INF] * (n + 1)
+    dp[n] = 0.0
+    nxt = [-1] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        for j in range(i + 1, min(i + 2 * mc, n) + 1):
+            w = vw(text[i:j])
+            if w > mc:
+                break
+            if j == n:  # 最終行
+                cost = 0.0 if w >= ORPHAN_MIN else (ORPHAN_MIN - w) * ORPHAN_PENALTY
+            else:
+                cost = float((mc - w) ** 2) + break_penalty(j)
+            tot = cost + dp[j]
+            if tot < dp[i]:
+                dp[i] = tot
+                nxt[i] = j
+    lines: list[str] = []
+    i = 0
+    while i < n and nxt[i] != -1:
+        lines.append(text[i:nxt[i]])
+        i = nxt[i]
+    if i < n:
+        lines.append(text[i:])
+    return lines
 
 
 def _dp_lines(text: str, max_chars: int | None = None) -> list[str]:
     """BudouX文節（辞書マージ済み）をDPで改行。
     - 最終行の余白コストは0（Knuth-Plass流。旧実装は最終行も詰めようとして歪んでいた）
     - 1〜3文字の孤児最終行にペナルティ
-    - 行長は max_chars 厳守（辞書マージで単一トークンが超える場合のみ許容）"""
+    - 行長は max_chars のハード制約。単一トークンが max_chars を超える場合
+      （BudouXの長大チャンク・辞書マージ）は文字レベルDPに切り替えて必ず収める"""
     mc = max_chars or MAX_LINE_CHARS
-    if len(text) <= mc:
+    if vw(text) <= mc:
         return [text]
-    toks = merge_tokens_by_dict(_budoux_parse(text), NO_BREAK_WORDS)
+    toks = merge_tokens_at(merge_tokens_by_dict(_budoux_parse(text), NO_BREAK_WORDS), telop_forbidden(text))
     n = len(toks)
     if n == 0:
         return [text]
+    if max(vw(t) for t in toks) > mc:
+        return _dp_lines_chars(text, toks, mc)
     INF = float("inf")
     dp = [INF] * (n + 1)
     dp[n] = 0.0
@@ -687,15 +826,23 @@ def _dp_lines(text: str, max_chars: int | None = None) -> list[str]:
     for i in range(n - 1, -1, -1):
         w = 0
         for j in range(i, n):
-            w += len(toks[j])
-            if w > mc and j > i:
+            w += vw(toks[j])
+            if w > mc:
                 break
             if j + 1 == n:  # 最終行
                 cost = 0.0 if w >= ORPHAN_MIN else (ORPHAN_MIN - w) * ORPHAN_PENALTY
-                if w > mc:
-                    cost += (w - mc) ** 2 * 10
             else:
-                cost = float((mc - w) ** 2) if w <= mc else (w - mc) ** 2 * 10.0
+                cost = float((mc - w) ** 2)
+                # 行末が連体の「の」だと名詞句が泣き別れる（「設計図は情報の／側に」型）→ 「は・が・を」等の後ろで割る方を選ぶ
+                if (toks[j].endswith("の") and toks[j + 1].startswith(BOUND_NOUN_HEAD)) or toks[j].endswith(LINE_END_ADNOMINAL):
+                    cost += LINE_END_NO_PENALTY
+                # 行末の「の」は後ろの名詞と泣き別れる（「性格の／違いだと」「影響の／重みが」型）
+                elif toks[j].endswith("の"):
+                    cost += LINE_END_NO_GENERAL
+                # 『』「」の中で改行しない（「『意識は脳が作る／ものだ』」型）
+                _ln = "".join(toks[i:j + 1])
+                if _ln.count("『") > _ln.count("』") or _ln.count("「") > _ln.count("」"):
+                    cost += LINE_IN_QUOTE_PENALTY
             tot = cost + dp[j + 1]
             if tot < dp[i]:
                 dp[i] = tot
@@ -748,7 +895,19 @@ class Card:
 def build_units(speech_text: str, norm_script: str, span_to_src) -> list[Unit]:
     units: list[Unit] = []
     script_pos = 0
-    for ch in speech_text:
+    pending_open: list[str] = []
+    chars_all = list(speech_text)
+    for idx, ch in enumerate(chars_all):
+        nxt = unicodedata.normalize("NFKC", chars_all[idx + 1]) if idx + 1 < len(chars_all) else ""
+        prev = units[-1].ch if units else ""
+        # 数字の途中のカンマ（8,000）は節の区切りではなく表示する
+        if ch in ",，.．" and prev.isdigit() and nxt.isdigit():   # 8,000 / 0.65
+            units.append(Unit("." if ch in ".．" else ",", units[-1].src_start, units[-1].src_end))
+            continue
+        # 英単語の間の空白（Science Advances）は表示する
+        if ch == " " and prev.isascii() and prev.isalpha() and nxt.isascii() and nxt.isalpha():
+            units.append(Unit(" ", units[-1].src_start, units[-1].src_end))
+            continue
         if ch in CLAUSE_PUNCT:
             if units:
                 units[-1].b = max(units[-1].b, 2)
@@ -759,6 +918,9 @@ def build_units(speech_text: str, norm_script: str, span_to_src) -> list[Unit]:
             continue
         if not ch.strip():
             continue
+        if ch in TELOP_ATTACH_NEXT:
+            pending_open.append(ch)
+            continue
         norm = normalize_text(ch)
         if norm:
             display = unicodedata.normalize("NFKC", ch)
@@ -767,11 +929,17 @@ def build_units(speech_text: str, norm_script: str, span_to_src) -> list[Unit]:
                 if script_pos >= len(norm_script):
                     break
                 s, e = span_to_src(script_pos, script_pos + 1)
+                for o in pending_open:
+                    units.append(Unit(o, s, e))
+                pending_open = []
                 units.append(Unit(dch, s, e))
                 script_pos += 1
-        elif ch == "ー" and units:
+        elif (ch == "ー" or ch in TELOP_KEEP_SYMBOLS or ch in TELOP_ATTACH_PREV) and units:
+            # 正規化で消えるがテロップには表示すべき記号（ψ等のギリシャ文字・J/ψの斜線・々・中点・」）は
+            # 直前ユニットの時間に相乗りさせて表示する（J/ψ→Jや「時々」→「時」の欠落対策）
             last = units[-1]
-            u = Unit("ー", last.src_start, last.src_end)
+            disp = unicodedata.normalize("NFKC", ch)
+            u = Unit(disp, last.src_start, last.src_end)
             units.append(u)
     sent = 0
     for u in units:
@@ -779,6 +947,36 @@ def build_units(speech_text: str, norm_script: str, span_to_src) -> list[Unit]:
         if u.b >= 3:
             sent += 1
     return units
+
+
+def fix_group_splits(groups: list[list[Unit]]) -> int:
+    """ジェットカットの区切り（文中の間を切った所）でテロップが語の途中から別カードになるのを防ぐ。
+    区切りが節・文の境目でなく、①数字や「という」等の途中（telop_forbidden）か ②区切りの前の断片が2文字以下（「あ｜の会社員」）なら、
+    前の断片を次のまとまりへ送る。③区切りの後の断片（次の節境界まで）が2文字以下なら前のまとまりへ戻す。戻り値=直した数。"""
+    fixed = 0
+    for g in range(len(groups) - 1):
+        A, B = groups[g], groups[g + 1]
+        if not A or not B or A[-1].b >= 2 or A[-1].sent != B[0].sent:
+            continue
+        k = len(A)
+        while k > 0 and A[k - 1].b < 2 and A[k - 1].sent == B[0].sent:
+            k -= 1
+        tail = A[k:]
+        m = 0
+        while m < len(B) - 1 and B[m].b < 2:
+            m += 1
+        head = B[:m + 1]
+        text = "".join(u.ch for u in tail + head)
+        bad = len(tail) in telop_forbidden(text) or text[len(tail) - 1:len(tail) + 1] == "とい"
+        if (bad or len(tail) <= 2) and len(tail) < len(A):
+            groups[g + 1] = tail + B
+            del A[k:]
+            fixed += 1
+        elif len(head) <= 2 and len(head) < len(B):
+            A.extend(head)
+            del B[:len(head)]
+            fixed += 1
+    return fixed
 
 
 def build_cards_for_segment(units: list[Unit], seg_i: int) -> list[Card]:
@@ -793,6 +991,15 @@ def build_cards_for_segment(units: list[Unit], seg_i: int) -> list[Card]:
             cur = []
     if cur:
         clauses.append(cur)
+    # 2文字以下の節（「ただ、」「でも、」）は次の節とつなげて1行にする（中途半端な所でカードが変わりすぎるのを防ぐ）
+    merged_cl: list[list[Unit]] = []
+    for cl in clauses:
+        if merged_cl and len(merged_cl[-1]) <= 2 and merged_cl[-1][-1].b < 3:
+            merged_cl[-1][-1].b = 0
+            merged_cl[-1] = merged_cl[-1] + cl
+        else:
+            merged_cl.append(cl)
+    clauses = merged_cl
 
     cards: list[Card] = []
     cur_lines: list[tuple[str, list[Unit]]] = []
@@ -823,6 +1030,11 @@ def build_cards_for_segment(units: list[Unit], seg_i: int) -> list[Card]:
             flush()
         # 節単体で3行以上 → 2行ずつ切る（例外的にカード分割を許可、境界はBudouX行）
         idx = 0
+        # 2行ずつ切ると最後が短い切れ端（「思われがちです」）だけのカードになるときは、先に1行だけ出す
+        if not cur_lines and len(line_units) % 2 == 1 and len(line_units) >= 3 and vw(line_units[-1][0]) < 9:
+            cur_lines += line_units[:1]
+            flush()
+            idx = 1
         while len(line_units) - idx > 2 - len(cur_lines):
             take = 2 - len(cur_lines)
             cur_lines += line_units[idx:idx + take]
@@ -839,7 +1051,7 @@ def build_cards_for_segment(units: list[Unit], seg_i: int) -> list[Card]:
 def reflow_merge(a: Card, b: Card) -> Card | None:
     """短尺カードの統合（同セグメント・同文のみ）。2行に収まらなければ None。"""
     plain = a.plain() + b.plain()
-    if len(plain) > MAX_LINE_CHARS * 2:
+    if vw(plain) > MAX_LINE_CHARS * 2:
         return None
     lines = _dp_lines(plain)
     if len(lines) > 2:
@@ -848,6 +1060,39 @@ def reflow_merge(a: Card, b: Card) -> Card | None:
     m.js, m.je = min(a.js, b.js), max(a.je, b.je)
     return m
 
+
+
+def rebalance_pair(a: Card, b: Card) -> list[Card] | None:
+    """a と b を合わせて行を組み直し、2行以内のカード1枚か2枚にする（文末の「んです」「ました」だけのカード対策）。
+    1枚に収まれば1枚。収まらなければ、後ろのカードが短くなりすぎない位置で2枚に分ける。js/je は呼び出し側で決める。"""
+    plain = a.plain() + b.plain()
+    units = a.units + b.units
+    if len(units) != len(plain):
+        return None
+    lines = _dp_lines(plain)
+    if len(lines) <= 2:
+        return [Card("\n".join(lines), units, a.seg, a.sent, head=a.head)]
+    best = None
+    for k in range(1, len(lines)):
+        p1, p2 = lines[:k], lines[k:]
+        if len(p1) > 2 or len(p2) > 2:
+            continue
+        n1 = sum(len(x) for x in p1); n2 = len(plain) - n1
+        if n2 < 5:
+            continue
+        sc = abs(n1 - n2)
+        if best is None or sc < best[0]:
+            best = (sc, k, n1)
+    if best is None:
+        return None
+    _, k, n1 = best
+    # 分ける位置だけ全体の改行から借り、各カードの中の改行はカードごとに組み直す（全体の3行割りのままだと括弧の中で割れた）
+    l1, l2 = _dp_lines(plain[:n1]), _dp_lines(plain[n1:])
+    if len(l1) > 2 or len(l2) > 2:
+        l1, l2 = lines[:k], lines[k:]
+    c1 = Card("\n".join(l1), units[:n1], a.seg, a.sent, head=a.head)
+    c2 = Card("\n".join(l2), units[n1:], a.seg if n1 < len(a.units) else b.seg, a.sent)
+    return [c1, c2]
 
 # ---------------- SRT ----------------
 
@@ -896,8 +1141,12 @@ def main(argv=None) -> int:
                     help="en=英語動画モード（レガシーエンジンへ委譲・ジェットカットなし）")
     ap.add_argument("--extra-cuts", default=None,
                     help="強制カット区間（srcタイムライン秒）'start-end,start-end'")
-    ap.add_argument("--word-safe-cuts", action="store_true",
-                    help="語区間に食い込む無音カットを語端でクランプ（語尾切れ防止）")
+    ap.add_argument("--word-safe-cuts", dest="word_safe_cuts",
+                    action="store_true", default=True,
+                    help="語区間に食い込む無音カットを語端でクランプ（既定ON・後方互換用）")
+    ap.add_argument("--no-word-safe-cuts", dest="word_safe_cuts",
+                    action="store_false",
+                    help="word-safeクランプを無効化（通常は使わない）")
     ap.add_argument("--telop-lead", type=float, default=0.0,
                     help="非先頭カードの先行表示秒。強制アライメント前提の既定0.0")
     ap.add_argument("--telop-min-dur", type=float, default=1.0,
@@ -905,18 +1154,21 @@ def main(argv=None) -> int:
     ap.add_argument("--max-line-chars", type=int, default=17)
     ap.add_argument("--min-silence", type=float, default=0.30)
     ap.add_argument("--keep-tail", type=float, default=0.40)
+    ap.add_argument("--min-word-tail", type=float, default=0.25,
+                    help="語の終わり（アライメント）から必ず残す秒数。語尾・文末の言い切りを守る）")
     ap.add_argument("--keep-lead", type=float, default=0.08)
+    ap.add_argument("--keep-tail-mid", type=float, default=None,
+                    help="文の途中の沈黙に残す余韻（既定=未指定=--keep-tail と同じ。詰めたいときだけ指定）")
     ap.add_argument("--timestamps-json", default=None,
                     help="HeyGen TTS等の単語タイムスタンプJSON。指定時はWhisper/alignを実行しない")
     ap.add_argument("--audio-offset", type=float, default=0.0)
     args = ap.parse_args(argv)
 
     if args.language == "en":
-        # ENはレガシーエンジン（takumi-youtube-edit-en STEP5-6 が依存する挙動を完全温存）
+        # ENはレガシーエンジン（挙動を完全温存）
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import analyze_pro_legacy
         return analyze_pro_legacy.main(argv)
-
 
     global FPS, MAX_LINE_CHARS, NO_BREAK_WORDS
     MAX_LINE_CHARS = args.max_line_chars
@@ -949,6 +1201,9 @@ def main(argv=None) -> int:
             return 1
         print(f"[transcript] using word timestamps: {ts_path} (offset={args.audio_offset:+.3f}s)")
         tr_text, tr_words = words_from_timestamp_json(ts_path, args.audio_offset)
+        _rj = json.loads(ts_path.read_text(encoding="utf-8"))
+        raw_words = [(float(w.get("end", 0.0)) + args.audio_offset, str(w.get("word", "")))
+                     for w in (_rj.get("word_timestamps") or _rj.get("words") or [])]
         (pdir / "transcript.json").write_text(json.dumps(
             {"source": "timestamps_json", "path": str(ts_path),
              "audio_offset": args.audio_offset}, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -957,6 +1212,8 @@ def main(argv=None) -> int:
                                   args.model, speech_text, args.align,
                                   silences, total)
         tr_text, tr_words = transcript_words(result)
+        raw_words = [(float(w.get("end", 0.0)), str(w.get("word", "")))
+                     for sg in result.get("segments", []) for w in sg.get("words", []) or []]
     if not tr_text or not tr_words:
         print("ERROR: empty word timestamps", file=sys.stderr)
         return 1
@@ -969,18 +1226,85 @@ def main(argv=None) -> int:
     # 2.5) ジェットカット構築（word-safeクランプ・強制カット対応）
     if args.word_safe_cuts:
         n0 = len(silences)
+        # 語の終わりは keep_tail（余韻）で守られるので、その分を差し引いてからクランプする。
+        # stable-ts が文末の語を無音へ0.3〜0.4秒延ばすと、語端クランプ＋keep_tail で余韻が二重に残り、
+        # 文間が長くなる（実例: 長尺回でジェットカット142秒→84秒）。語頭と語そのものは従来どおり守る。
+        # ただし語端ちょうどで切れる所が出た（実例: 「考えているんです。」の余韻0秒・「ということでした」が言い切れていない）
+        # → 語の終わりから最低 --min-word-tail 秒は必ず残す（keep_tail − min_word_tail だけ差し引く）。
+        # さらに stable-ts が語の終わりを無音へ延ばした所は、-45dB の深い無音の始まり（実際に音が消えた所）を語の終わりとみなす。
+        # 延ばしたまま守ると文間が切れず、素材の切替が数秒先のカットへ寄る（実例: [カムリターン] が11秒ずれた）。
+        _mid_eff = args.keep_tail if args.keep_tail_mid is None else min(args.keep_tail, args.keep_tail_mid)
+        _back = max(0.0, _mid_eff - args.min_word_tail)
+        deep = detect_silences(ffmpeg, video, -45.0, 0.08)
+        _deep_all = deep
+        import bisect as _bs
+        _ds = [a for a, _ in deep]
+
+        def _real_end(w):
+            k = _bs.bisect_right(_ds, w.end) - 1
+            if k >= 0 and deep[k][0] > w.start + 0.05 and deep[k][1] > w.end:
+                return deep[k][0]
+            return w.end
+        # 注: 語がまるごと深い無音に入る所を守らない案は、切りすぎ（カット1.6倍・語尾切れ多発）になったので不採用
         silences = clamp_silences_to_words(
-            silences, [(w.start, w.end) for w in tr_words])
+            silences, [(w.start, max(w.start + 0.05, _real_end(w) - _back)) for w in tr_words])
         print(f"[jetcut] word-safe clamp: silences {n0} -> {len(silences)}")
+    if not args.word_safe_cuts:
+        _deep_all = detect_silences(ffmpeg, video, -45.0, 0.08)
     forced: list[tuple[float, float]] = []
     if args.extra_cuts:
         for part in args.extra_cuts.split(","):
             a, b = part.split("-")
             forced.append((float(a), float(b)))
         print(f"[jetcut] extra-cuts: {forced}")
+    # --keep-tail-mid: 文の途中の沈黙だけ余韻を短くして間を詰める（直前の語が「。！？」で終わる=文の切れ目は従来どおり --keep-tail）。
+    # 語のテキストに句読点が付かない入力（句読点なしのタイムスタンプJSON等）では文末を判別できないので無効にする。
+    tail_for = None
+    if args.keep_tail_mid is not None:
+        _rw = sorted(raw_words)
+        if not any(re.search(r"[。！？!?]", w) for _, w in _rw):
+            print("[warn] --keep-tail-mid: 語に句読点が無く文末を判別できないため無効（--keep-tail を一律適用）", file=sys.stderr)
+        else:
+            _rends = [e for e, _ in _rw]
+
+            def tail_for(s0):
+                k = bisect.bisect_right(_rends, s0 + 0.08) - 1
+                while k >= 0 and not _rw[k][1].strip():
+                    k -= 1
+                if k < 0:
+                    return args.keep_tail
+                return args.keep_tail if re.search(r"[。！？!?]|pause|break", _rw[k][1]) else args.keep_tail_mid
     removed, kept, seg_bounds, total_jc = build_jetcut(
         silences, total, args.keep_tail, args.keep_lead, args.min_silence,
-        forced=forced)
+        forced=forced, tail_for=tail_for)
+    # 素材・見出しの切替位置（タグの直後の語の頭）の近くにカットが無ければ、語の手前の無音に1コマの強制カットを入れて切れ目を作る。
+    # 切替は必ずカット境界で行う契約のため、切れ目が無いと数秒先のカットへ寄ってしまう（実例: [カムリターン] が10.9秒ずれた）。
+    _s2j = make_src_to_jc(removed)
+    _add = []
+    for e in events:
+        wi = interp(anchors, e.script_pos)
+        w = word_for_transcript_index(tr_words, wi)
+        t = w.start
+        if min(abs(b - _s2j(t)) for b in seg_bounds) <= 0.3:
+            continue
+        # 切れ目は実際に音が消えている所（-45dB の無音）にだけ置く。語の頭の時刻は実際の声より遅いことがあり、
+        # そこから逆算すると声の出だしに食い込む（実例: qa_sync 境界同期NG 6か所）。
+        k = tr_words.index(w) if w in tr_words else -1
+        pe = tr_words[k - 1].start if k > 0 else 0.0
+        cand = [(a, b) for a, b in _deep_all if b - a >= 0.1 and pe < b <= t + 0.35]
+        if not cand:
+            continue
+        a, b = max(cand, key=lambda x: x[1])
+        fb = qframe(b - min(args.keep_lead, (b - a) / 2))
+        fa = qframe(fb - 1.0 / FPS)
+        if fa >= a:
+            _add.append((fa, fb))
+    if _add:
+        _add = sorted(set(_add))
+        print(f"[jetcut] 切替位置に切れ目を追加: {len(_add)}か所")
+        removed, kept, seg_bounds, total_jc = build_jetcut(
+            silences, total, args.keep_tail, args.keep_lead, args.min_silence,
+            forced=forced + _add, tail_for=tail_for)
     print(f"[jetcut] silences={len(silences)} removed={len(removed)} "
           f"source={total:.2f}s -> jetcut={total_jc:.2f}s (cut {total-total_jc:.2f}s)")
     src_to_jc = make_src_to_jc(removed)
@@ -993,6 +1317,7 @@ def main(argv=None) -> int:
         "seg_bounds": seg_bounds,
         "params": {"noise_db": args.noise_db, "min_silence": args.min_silence,
                    "keep_tail": args.keep_tail, "keep_lead": args.keep_lead,
+                   "keep_tail_mid": args.keep_tail_mid,
                    "word_safe_cuts": bool(args.word_safe_cuts),
                    "extra_cuts": args.extra_cuts},
     }
@@ -1030,7 +1355,7 @@ def main(argv=None) -> int:
             continue
         end = total_jc
         for nxt in plan_events[i + 1:]:
-            if nxt["type"] in ("cam_return", "slide", "picture", "broll", "board"):
+            if nxt["type"] in ("cam_return", "slide", "picture", "motion", "broll", "board"):
                 end = nxt["jc_start"]
                 break
         end = snap_to_segment(end)
@@ -1058,6 +1383,9 @@ def main(argv=None) -> int:
         seg_i = max(seg_i, last_seg)  # 語タイミング揺れによる逆行を禁止
         groups[seg_i].append(u)
         last_seg = seg_i
+    n_fix = fix_group_splits(groups)
+    if n_fix:
+        print(f"[telop] jetcut区切りでの語・数字の途中分割を補正: {n_fix}箇所")
 
     all_cards: list[Card] = []
     for seg_i, us in enumerate(groups):
@@ -1087,6 +1415,33 @@ def main(argv=None) -> int:
             i += 1
         all_cards.extend(cards)
 
+    # 文末の短い断片を1枚で出さない（「んです」だけが溢れて次のテロップ表示になるのを無くす）。
+    # 同じ文の続きのカードが「5文字未満」か「文末で0.8秒未満」なら、ジェットカットの区切りをまたいでも前のカードとまとめ、
+    # 2行に収まらなければ行を組み直して2枚に分け直す（後ろが5文字以上になる位置）。
+    def _tail_orphan(b: Card) -> bool:
+        return len(b.plain()) < 5 or (b.units[-1].b >= 3 and (b.je - b.js) < 0.8)
+    n_orph = 0
+    i = 0
+    while i < len(all_cards) - 1:
+        a, b = all_cards[i], all_cards[i + 1]
+        if a.sent == b.sent and _tail_orphan(b):
+            r = rebalance_pair(a, b)
+            if r is not None:
+                if len(r) == 1:
+                    r[0].js, r[0].je = a.js, b.je
+                else:
+                    c1, c2 = r
+                    c1.js = a.js
+                    c2.js = min(b.je - 0.4, max(a.js + 0.4, src_to_jc(c2.src_start) - LEAD))
+                    c1.je, c2.je = c2.js, b.je
+                all_cards[i:i + 2] = r
+                n_orph += 1
+                if len(r) == 1:
+                    continue
+        i += 1
+    if n_orph:
+        print(f"[telop] 文末の短い断片をまとめ直し: {n_orph}箇所")
+
     caps_src = [{"text": c.text, "start": round(c.src_start, 3), "end": round(c.src_end, 3)}
                 for c in all_cards]
     caps_jc = [{"text": c.text, "start": c.js, "end": c.je, "_head": c.head, "_seg": c.seg}
@@ -1112,21 +1467,46 @@ def main(argv=None) -> int:
         elif c["end"] <= c["start"]:
             c["end"] = round(c["start"] + 0.8, 3)
 
+    # 行頭禁則: 「々・」』%ー」でカード／行が始まる場合は前のカード（行）の末尾へ移す
+    NO_HEAD = TELOP_ATTACH_PREV | {"%", "％", "ー"}
+    for caps in (caps_src, caps_jc):
+        for i in range(1, len(caps)):
+            while caps[i]["text"] and caps[i]["text"][0] in NO_HEAD and caps[i - 1]["text"]:
+                caps[i - 1]["text"] += caps[i]["text"][0]
+                caps[i]["text"] = caps[i]["text"][1:].lstrip("\n")
+        for c in caps:   # カード内の改行の直後も同じ禁則
+            while True:
+                m = re.search("\n([" + re.escape("".join(NO_HEAD)) + "])", c["text"])
+                if not m:
+                    break
+                c["text"] = c["text"][:m.start()] + m.group(1) + "\n" + c["text"][m.end():]
     write_srt(caps_src, pdir / "telop_source.srt")
     write_srt(caps_jc, pdir / "telop_jetcut.srt")
     (pdir / "telop_jetcut.json").write_text(json.dumps(caps_jc, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # 5) 見出しの可視区間（スライド/Bロール/ボード中は非表示）
+    # 5) 見出しの可視区間（全画面のスライド/モーション/Bロール中は非表示）
+    # 方針: メイン動画（アバターが映っている間）は見出しを常に出す。
+    #   人物の左にボードを描いている間も消さない（board は非表示リストから外した）。
+    #   オープニング（最初の[見出し]より前）にも見出しを出す。文言はプロジェクトの opening_heading.txt
+    #   （無ければ環境変数 CLBS_OPENING_HEADING／旧名 TAKUMI_OPENING_HEADING）。通常はタイトルの前半（例「お金の悩みが消える考え方」）。
+    _op_file = pdir / "opening_heading.txt"
+    _op = (_op_file.read_text(encoding="utf-8").strip() if _op_file.exists() else "") or _env("OPENING_HEADING", "").strip()
+    _first_h = next((it for it in plan_events if it["type"] == "heading"), None)
+    if _op and (_first_h is None or _first_h["jc_start"] > 0.5):
+        plan_events.insert(0, {"type": "heading", "number": None, "text": _op, "label": "[見出し(オープニング)]",
+                               "src": 0.0, "jc_start": 0.0, "opening": True})
+    elif not _op and _first_h is not None and _first_h["jc_start"] > 0.5:
+        print(f"[warn] 最初の見出しまで {_first_h['jc_start']:.1f}s 見出しなし（opening_heading.txt にタイトル前半を書くと出る）")
     tel_starts = sorted(c["start"] for c in caps_jc)
     ALIGN_TOL = 0.8
     headings = [it for it in plan_events if it["type"] == "heading"]
     for h in headings:
-        if tel_starts:
+        if tel_starts and not h.get("opening"):
             near = min(tel_starts, key=lambda x: abs(x - h["jc_start"]))
             if abs(near - h["jc_start"]) <= ALIGN_TOL:
                 h["jc_start"] = round(near, 6)
     fullscreen = [(it["jc_start"], it["jc_end"]) for it in plan_events
-                  if it["type"] in ("slide", "broll", "board") and "jc_end" in it]
+                  if it["type"] in ("slide", "motion", "broll") and "jc_end" in it]
     for i, h in enumerate(headings):
         h_start = h["jc_start"]
         h_end = headings[i + 1]["jc_start"] if i + 1 < len(headings) else total_jc
@@ -1151,7 +1531,7 @@ def main(argv=None) -> int:
                    ensure_ascii=False, indent=2), encoding="utf-8")
 
     # 6) レポート
-    lines = ["# takumi-youtube-edit Timing Report", "",
+    lines = ["# clbs-youtube-edit Timing Report", "",
              f"- source: {total:.2f}s / jetcut: {total_jc:.2f}s (cut {total-total_jc:.2f}s, {len(removed)} points)",
              f"- fps: {FPS:g} / word-timing: "
              + ("timestamps-json" if args.timestamps_json else "stable-ts/whisper (see transcript.json)"),
