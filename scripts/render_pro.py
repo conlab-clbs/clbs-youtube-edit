@@ -359,6 +359,21 @@ def main(argv=None) -> int:
     def en_between(s: float, e: float) -> str:
         return f"between(t,{esc(s - hf)},{esc(e - hf)})"
 
+    def sum_expr(terms) -> str:
+        """between項の総和を、二分木状の括弧付けで組む。
+        新しめのffmpegは式パーサに再帰深さ制限があり、数百項の左結合チェーン(a+b+c+...)を
+        「Cannot allocate memory」で拒否する（カットが約250個を超える長尺動画で発生）。"""
+        a = list(terms)
+        if not a:
+            return "0"
+
+        def bal(x):
+            if len(x) == 1:
+                return x[0]
+            m = len(x) // 2
+            return "(" + bal(x[:m]) + "+" + bal(x[m:]) + ")"
+        return bal(a)
+
     # 見出しPNG
     headings = [e for e in plan["events"] if e["type"] == "heading"]
     hpng = []
@@ -534,7 +549,7 @@ def main(argv=None) -> int:
     fc = []
 
     # ---- 映像ジェットカット（半開区間・1デコード）----
-    keep_expr = "+".join(en_between(c["start"], c["end"]) for c in kept)
+    keep_expr = sum_expr(en_between(c["start"], c["end"]) for c in kept)
     fc.append(f"[0:v]select='{keep_expr}',setpts=N/FRAME_RATE/TB[jc]")
     splits = ["base0"]
     if punchin:
@@ -584,7 +599,7 @@ def main(argv=None) -> int:
         odd_iv = [(seg_bounds[i], seg_bounds[i + 1])
                   for i in range(1, len(seg_bounds) - 1, 2)]
         if odd_iv:
-            expr = "+".join(en_between(s, e) for s, e in odd_iv)
+            expr = sum_expr(en_between(s, e) for s, e in odd_iv)
             cur = chain(cur, "[pz]", expr, "0:0")
 
     # ---- ワイプ ----
@@ -660,7 +675,7 @@ def main(argv=None) -> int:
         lbl = f"[sl{n}_{slide_take[n]}]"; slide_take[n] += 1
         cur = chain(cur, lbl, en_between(s, e), "0:0")
     if use_wipe:
-        expr = "+".join(en_between(s, e) for _, s, e in slide_events)
+        expr = sum_expr(en_between(s, e) for _, s, e in slide_events)
         cur = chain(cur, "[wipe]", expr, f"{W-WIPE_W-40}:40")
     pic_take = {n: 0 for n in pic_nums}
     for n, s, e in pic_events:
@@ -687,16 +702,16 @@ def main(argv=None) -> int:
     for i, hp in enumerate(hpng):
         if not hp["intervals"]:
             continue
-        expr = "+".join(en_between(s, e) for s, e in hp["intervals"])
+        expr = sum_expr(en_between(s, e) for s, e in hp["intervals"])
         cur = chain(cur, f"[{idx[f'h{i}']}:v]", expr, os.environ.get("CLBS_HEADING_POS", "40:40"))
 
     if side and side["intervals"]:
-        cur = chain(cur, f"[{idx['side']}:v]", "+".join(en_between(a_, b_) for a_, b_ in side["intervals"]),
+        cur = chain(cur, f"[{idx['side']}:v]", sum_expr(en_between(a_, b_) for a_, b_ in side["intervals"]),
                     f"{side['x']}:{side['y']}")
 
     # ---- LINEバナー（右上・全画面素材中は非表示）----
     if banner and banner.get("intervals"):
-        expr = "+".join(en_between(s_, e_) for s_, e_ in banner["intervals"])
+        expr = sum_expr(en_between(s_, e_) for s_, e_ in banner["intervals"])
         cur = chain(cur, f"[{idx['banner']}:v]", expr, os.environ.get("CLBS_BANNER_POS", "W-w-30:24"))
 
     # ---- テロップ焼き込み ----

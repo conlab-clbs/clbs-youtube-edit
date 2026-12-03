@@ -176,7 +176,7 @@ def normalize_text(text: str) -> str:
     text = unicodedata.normalize("NFKC", text).lower()
     text = re.sub(r"[\s　]+", "", text)
     text = re.sub(r"[「」『』“”\"'’‘、。，．・：:；;！？!?…—―ー\-〜~（）()\[\]【】<>＜＞/／&＆]", "", text)
-    text = re.sub(r"[^0-9a-zぁ-んァ-ン一-龥]", "", text)
+    text = re.sub(r"[^0-9a-zぁ-んァ-ヶ一-龥]", "", text)   # ァ-ヶ: 「ヴ」「ヵ」「ヶ」もテロップから落とさない
     return text
 
 
