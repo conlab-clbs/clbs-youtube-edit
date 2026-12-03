@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-clbs-youtube-edit / Premiere XML（takumiエンジン統合版） 書き出し（XMEML v4）
+clbs-youtube-edit / Premiere XML 書き出し（XMEML v4）
 fps は jetcut_plan.json の実測値を使用（旧: 30固定）。
 入力: jetcut_plan.json + timing_plan.json + video.mp4 + 素材
 トラック契約（厳守）:
   V1 メイン動画（ジェットカット済み）/ V2 ピクチャー / V3 スライド /
-  V4 Bロール / V5 ワイプ（スライド中のみ・右上）/ V6 ボード / A1 左ch / A2 右ch
+  V4 Bロール＋モーション / V5 ワイプ（スライド中のみ・右上）/ V6 ボード / A1 左ch / A2 右ch
 ※ 見出し・テロップは焼き込み(render_pro.py)とSRT(telop_jetcut.srt)で対応。
 """
 from __future__ import annotations
@@ -45,6 +45,9 @@ def asset_for(pdir: Path, typ: str, num: int) -> Path | None:
         return resolve(pdir, [f"スライド/slide_{num:03d}.png", f"slides/slide_{num:03d}.png",
                               f"スライド/slide_{num:03d}.jpg", f"slides_page-{num}.jpg",
                               f"slide{num:02d}.png", f"slide_{num:02d}.png", f"slide{num:02d}.jpg"])
+    if typ == "motion":
+        return resolve(pdir, [f"モーション/motion{num:02d}.png", f"motion/motion{num:02d}.png",
+                              f"モーション/motion_{num:02d}.png", f"motion{num:02d}.png"])
     if typ == "broll":
         return resolve(pdir, [f"broll/broll{num:02d}.mp4", f"broll/broll{num}.mp4",
                               f"Bロール/broll{num:02d}.mp4", f"broll{num:02d}.mp4"])
@@ -149,10 +152,10 @@ def main(argv=None) -> int:
     total_frames = cum
 
     v2 = v3 = v4 = v5 = v6 = ""
-    n_pic = n_sld = n_brl = n_brd = 0
+    n_pic = n_sld = n_brl = n_brd = n_mot = 0
     slide_intervals = []
     for ev in plan["events"]:
-        if ev["type"] not in ("picture", "slide", "broll", "board") or "jc_end" not in ev:
+        if ev["type"] not in ("picture", "slide", "motion", "broll", "board") or "jc_end" not in ev:
             continue
         sf = round(ev["jc_start"] * FPS); ef = max(round(ev["jc_end"] * FPS), sf + 1)
         path = asset_for(pdir, ev["type"], ev["number"] or 1)
@@ -165,6 +168,8 @@ def main(argv=None) -> int:
             v2 += vclip(f"v2-{n_pic}", name, url, 0, ef - sf, sf, ef, PICTURE_SCALE, *PICTURE_POS, is_image=True); n_pic += 1
         elif ev["type"] == "slide":
             v3 += vclip(f"v3-{n_sld}", name, url, 0, ef - sf, sf, ef, SLIDE_SCALE, *SLIDE_POS, is_image=True); n_sld += 1
+        elif ev["type"] == "motion":  # V4 全画面静止画（パンは手仕上げ側で付ける）
+            v4 += vclip(f"v4m-{n_mot}", name, url, 0, ef - sf, sf, ef, is_image=True); n_mot += 1
         elif ev["type"] == "broll":
             v4 += vclip(f"v4-{n_brl}", name, url, 0, ef - sf, sf, ef); n_brl += 1
         elif ev["type"] == "board":  # V6 左空間チョーク（透過PNG・アバター主画面のまま）
@@ -201,7 +206,7 @@ def main(argv=None) -> int:
 """
     out = pdir / "project_premiere.xml"
     out.write_text(xml, encoding="utf-8")
-    print(f"[xml] V1={len(placements)} V2={n_pic} V3={n_sld} V4={n_brl} V5={wi} V6={n_brd}  frames={total_frames}")
+    print(f"[xml] V1={len(placements)} V2={n_pic} V3={n_sld} V4={n_brl}+モーション{n_mot} V5={wi} V6={n_brd}  frames={total_frames}")
     print(f"- {out}")
     return 0
 

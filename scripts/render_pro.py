@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """
-takumi-youtube-edit / 全合成MP4レンダラー（clbs-youtube-edit render_pro.py の後継・日本語専用）
+clbs-youtube-edit / 全合成MP4レンダラー（日本語エンジン。英語は --language en で *_legacy.py へ委譲）
 
 改善点（旧スキルからの差分）:
  1) 音声は asplit + atrim（サンプル精度）で各チャンク尺を「映像フレーム数÷fps」と厳密一致させる。
     映像 select は半開区間 [S, E)（0.5フレームシフト）で1チャンク=正確に(E-S)*fpsフレーム。
     → analyze の seg_bounds と実レンダが恒等になり、テロップ先行/音声遅れが構造的に消える。
  2) カット点に5msマイクロフェード（aselectハードカットのクリックノイズ除去）。
- 3) 2パス loudnorm（-14 LUFS / TP -1.5、YouTube基準）。TAKUMI_LOUDNORM=0 で無効。
- 4) 交互パンチイン（カットごとに100%/104%を交互適用）。既定オフ（2026-09-29 本人「倍率は固定に」）。TAKUMI_PUNCHIN=1 で有効。
+ 3) 2パス loudnorm（-14 LUFS / TP -1.5、YouTube基準）。CLBS_LOUDNORM=0 で無効。
+ 4) 交互パンチイン（カットごとに100%/104%を交互適用）。既定オフ（アバターの倍率は固定）。CLBS_PUNCHIN=1 で有効。
  5) fps は ffprobe 実測（旧: 30固定。HeyGenの25fps素材で量子化誤差が拡大していた）。
  6) チョーク [ボードN] の左空間合成に対応（旧renderは未実装・XMLのみだった）。
  7) Bロールは番号ごとに個別入力（旧: broll01のみ全区間流用）。
+ 8) [モーションN]＝全画面の静止画＋ゆっくりパン（Bロール動画の代替）。
+ 9) 全画面素材の隙間（CLBS_FS_SNAP 秒以下）はメインカメラを出さず前の素材を延ばして埋める。
+10) 見出し: プロジェクトの opening_heading.txt があれば冒頭にも出す。右肩のサイドタイトル: side_title.txt（任意）。
 
 入力: video.mp4 / jetcut_plan.json / timing_plan.json / telop_jetcut.json / 素材
 出力: final.mp4 / heading_*.png / telop.ass / _filtergraph.txt
@@ -39,6 +42,11 @@ AFADE = 0.005  # カット点マイクロフェード秒
 # AttributeError で即死する（2026-07-15 EN#11編集で発覚・回帰）。
 # ここでは外部参照用の後方互換デフォルト値のみを復元する。JP本体(main)のロジック・既定値は無変更。
 FPS = 30  # HeyGen出力=30fps固定という前提の後方互換デフォルト（旧render_pro_legacy.py準拠）
+
+
+def _env(name: str, default: str = "") -> str:
+    """環境変数 CLBS_<name>。旧名 TAKUMI_<name> も後方互換で読む。"""
+    return os.environ.get("CLBS_" + name, os.environ.get("TAKUMI_" + name, default))
 
 
 def ff() -> str:
@@ -97,7 +105,7 @@ def make_wipe_border(out: Path, w: int, h: int, r: int) -> None:
     img.save(out)
 
 
-# ---------- 見出しバー PNG（Takumi既定: 紺地×金枠×白字。CLBS_HEADING_THEME=light で旧配色） ----------
+# ---------- 見出しバー PNG（標準: 紺地×金枠×白字。CLBS_HEADING_THEME=light で明るい配色） ----------
 def render_heading_png(text: str, out: Path) -> tuple[int, int]:
     theme = os.environ.get("CLBS_HEADING_THEME", "dark_gold")
     if theme == "plain_white":
@@ -114,6 +122,23 @@ def render_heading_png(text: str, out: Path) -> tuple[int, int]:
                stroke_width=sw, stroke_fill=(0, 0, 0, 235))
         img.save(out)
         return img.width, img.height
+    if theme == "red_frame":
+        # red_frame: 赤地＋白の二重枠＋白の明朝体・左端ぴったり（CLBS_HEADING_FONT / CLBS_HEADING_SIZE で調整）
+        hfont = os.environ.get("CLBS_HEADING_FONT", "/System/Library/Fonts/ヒラギノ明朝 ProN.ttc")
+        font = ImageFont.truetype(hfont, int(os.environ.get("CLBS_HEADING_SIZE", "44")), index=2 if hfont.endswith(".ttc") else 0)
+        tmp = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+        tb = tmp.textbbox((0, 0), text, font=font)
+        tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        pad_x, pad_y = 30, 16
+        w, h = tw + pad_x * 2, th + pad_y * 2
+        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rectangle([0, 0, w - 1, h - 1], fill=(226, 38, 44, 240))
+        d.rectangle([5, 5, w - 6, h - 6], outline=(255, 255, 255, 255), width=3)
+        d.rectangle([10, 10, w - 11, h - 11], outline=(255, 255, 255, 170), width=1)
+        d.text((pad_x - tb[0], pad_y - tb[1]), text, font=font, fill=(255, 255, 255, 255))
+        img.save(out)
+        return w, h
     if theme == "dark_gold":
         box_fill = (14, 20, 38, 235)
         box_outline = (201, 166, 88, 255)
@@ -133,6 +158,33 @@ def render_heading_png(text: str, out: Path) -> tuple[int, int]:
     d.rounded_rectangle([1, 1, w - 2, h - 2], radius=18, fill=box_fill,
                         outline=box_outline, width=3)
     d.text((pad_x - tb[0], pad_y - tb[1]), text, font=font, fill=text_fill)
+    img.save(out)
+    return w, h
+
+
+# ---------- 右肩のサイドタイトル（番組名・シリーズ名。side_title.txt があるときだけ） ----------
+def render_side_title_png(main: str, tag: str, out: Path) -> tuple[int, int]:
+    """右端に付く半透明の紺黒の帯＋左に金の縦線＋白文字＋金の札（例: 番組名［前編］）。"""
+    GOLD = (201, 166, 88, 255)
+    f = ImageFont.truetype(FONT, 36)
+    fp = ImageFont.truetype(FONT, 28)
+    tmp = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+    b1 = tmp.textbbox((0, 0), main, font=f); w1, h1 = b1[2] - b1[0], b1[3] - b1[1]
+    pw = ph = 0
+    if tag:
+        b2 = tmp.textbbox((0, 0), tag, font=fp); w2, h2 = b2[2] - b2[0], b2[3] - b2[1]
+        pw, ph = w2 + 28, h1 + 10
+    h = h1 + 34
+    w = 26 + w1 + (18 + pw if tag else 0) + 46
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rectangle([0, 0, w, h], fill=(8, 12, 24, 190))
+    d.rectangle([0, 0, 6, h], fill=GOLD)
+    d.text((26 - b1[0], (h - h1) // 2 - b1[1]), main, font=f, fill=(255, 255, 255, 255))
+    if tag:
+        px, py = 26 + w1 + 18, (h - ph) // 2
+        d.rounded_rectangle([px, py, px + pw, py + ph], radius=ph // 2, fill=GOLD)
+        d.text((px + 14 - b2[0], py + (ph - h2) // 2 - b2[1]), tag, font=fp, fill=(14, 20, 38, 255))
     img.save(out)
     return w, h
 
@@ -179,7 +231,7 @@ def render_line_banner(out: Path) -> tuple[int, int]:
 
 
 def build_ass(caps: list[dict], out: Path) -> None:
-    # Takumi既定フチ=紺 #233B6C（レイアウト契約）。CLBS_TELOP_OUTLINE=RRGGBB で上書き
+    # 標準フチ=紺 #233B6C（レイアウト契約）。CLBS_TELOP_OUTLINE=RRGGBB で上書き
     rgb = os.environ.get("CLBS_TELOP_OUTLINE", "233B6C").strip().lstrip("#")
     bgr = (rgb[4:6] + rgb[2:4] + rgb[0:2]).upper()
     y_env = os.environ.get("CLBS_TELOP_Y", "").strip()
@@ -191,8 +243,13 @@ def build_ass(caps: list[dict], out: Path) -> None:
         style_line = (f"Style: Default,{FONT_NAME},{fs},&H00FFFFFF,&H00FFFFFF,"
                       f"&H{box_a}000000,&H{box_a}000000,-1,0,0,0,100,100,0,0,3,16,0,2,20,20,42,1")
     else:
-        style_line = (f"Style: Default,{FONT_NAME},90,&H00FFFFFF,&H00FFFFFF,"
-                      f"&H00{bgr},&H64000000,-1,0,0,0,100,100,0,0,1,6,2,2,20,20,20,1")
+        # CLBS_TELOP_COLOR=RRGGBB で文字色（例: 赤文字＋白縁）、CLBS_TELOP_OUTLINE_W／_SHADOW／_SIZE で縁幅・影・大きさ
+        prgb = os.environ.get("CLBS_TELOP_COLOR", "FFFFFF").strip().lstrip("#")
+        pbgr = (prgb[4:6] + prgb[2:4] + prgb[0:2]).upper()
+        ow = os.environ.get("CLBS_TELOP_OUTLINE_W", "6"); shw = os.environ.get("CLBS_TELOP_SHADOW", "2")
+        fs = os.environ.get("CLBS_TELOP_SIZE", "90")
+        style_line = (f"Style: Default,{FONT_NAME},{fs},&H00{pbgr},&H00{pbgr},"
+                      f"&H00{bgr},&H64000000,-1,0,0,0,100,100,0,0,1,{ow},{shw},2,20,20,20,1")
     head = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {W}
@@ -231,6 +288,11 @@ def asset_for(pdir: Path, typ: str, num: int) -> Path | None:
         return resolve(pdir, [f"スライド/slide_{num:03d}.png", f"slides/slide_{num:03d}.png",
                               f"スライド/slide_{num:03d}.jpg",
                               f"slide{num:02d}.png", f"slide_{num:02d}.png", f"slide{num:02d}.jpg"])
+    if typ == "motion":
+        return resolve(pdir, [f"モーション/motion{num:02d}.png", f"motion/motion{num:02d}.png",
+                              f"モーション/motion_{num:02d}.png", f"motion/motion_{num:02d}.png",
+                              f"モーション/motion{num:02d}.jpg", f"motion/motion{num:02d}.jpg",
+                              f"materials/motion{num:02d}.png", f"motion{num:02d}.png"])
     if typ == "broll":
         return resolve(pdir, [f"broll/broll{num:02d}.mp4", f"broll/broll{num}.mp4",
                               f"Bロール/broll{num:02d}.mp4", f"broll{num:02d}.mp4"])
@@ -305,11 +367,35 @@ def main(argv=None) -> int:
         w, h = render_heading_png(hd["text"], p)
         hpng.append({"path": p, "w": w, "h": h, "intervals": hd.get("visible_intervals", [])})
 
+    # 右肩のサイドタイトル: プロジェクトの side_title.txt（1行目=タイトル・2行目=札の文字 例「前編」）。無ければ出さない。
+    # アバターが映っている間だけ出す（全画面のスライド/モーション/Bロール中は隠す）。高さは左上の見出しバーと中心をそろえる。
+    side = None
+    _sf = pdir / "side_title.txt"
+    if _sf.exists() and _sf.read_text(encoding="utf-8").strip():
+        _ln = [x.strip() for x in _sf.read_text(encoding="utf-8").strip().splitlines()]
+        sp = pdir / "side_title.png"
+        sw, sh = render_side_title_png(_ln[0], _ln[1] if len(_ln) > 1 else "", sp)
+        _hh = hpng[0]["h"] if hpng else render_heading_png("見出し", pdir / "_heading_ref.png")[1]
+        _fsv = sorted((e["jc_start"], e["jc_end"]) for e in plan["events"]
+                      if e["type"] in ("slide", "motion", "broll") and "jc_end" in e)
+        _vis, _cur = [], 0.0
+        for a_, b_ in _fsv:
+            if a_ > _cur + 0.05:
+                _vis.append((_cur, a_))
+            _cur = max(_cur, b_)
+        if total_jc > _cur + 0.05:
+            _vis.append((_cur, total_jc))
+        side = {"path": sp, "x": W - sw, "y": int(round(40 + _hh / 2 - sh / 2)), "intervals": _vis}
+
     ass = pdir / "telop.ass"
     build_ass(caps, ass)
 
     banner = None
-    if (os.environ.get("CLBS_LINE_BANNER") == "1"
+    _bp = os.environ.get("CLBS_BANNER_PNG", "").strip()   # 案件ごとの右上告知PNG（任意）
+    if _bp and Path(_bp).exists():
+        _bi = Image.open(_bp)
+        banner = {"path": Path(_bp), "w": _bi.width, "h": _bi.height}
+    elif (os.environ.get("CLBS_LINE_BANNER") == "1"
             and os.environ.get("CLBS_NO_LINE_BANNER") != "1"):
         bpath = pdir / "line_banner.png"
         bw, bh = render_line_banner(bpath)
@@ -324,8 +410,30 @@ def main(argv=None) -> int:
 
     slide_events = events_of("slide")
     pic_events = events_of("picture")
+    motion_events = events_of("motion")
     broll_events = events_of("broll")
     board_events = events_of("board")
+
+    # ---- 全画面素材の隙間埋め ----
+    # スライド/モーション/Bロールが連続する箇所で数フレームの隙間にメインカメラが一瞬映る（サブリミナル露出）のを防ぐ。
+    # 隙間が CLBS_FS_SNAP 秒（既定0.6）以下なら前の素材の終端を次の素材の開始に密着させる。意図的なカムリターン（隙間大）は残す。
+    snap_gap = float(_env("FS_SNAP", "0.6"))
+    if snap_gap > 0:
+        fs = ([("slide", i, s, e) for i, (_, s, e) in enumerate(slide_events)]
+              + [("motion", i, s, e) for i, (_, s, e) in enumerate(motion_events)]
+              + [("broll", i, s, e) for i, (_, s, e) in enumerate(broll_events)])
+        fs.sort(key=lambda x: x[2])
+        snapped = 0
+        for a, b in zip(fs, fs[1:]):
+            gap = b[2] - a[3]
+            if 0 < gap <= snap_gap:
+                kind, i = a[0], a[1]
+                lst = {"slide": slide_events, "motion": motion_events, "broll": broll_events}[kind]
+                n, s, _ = lst[i]
+                lst[i] = (n, s, b[2])
+                snapped += 1
+        if snapped:
+            print(f"[snap] 全画面素材の隙間埋め: {snapped}箇所 (gap<= {snap_gap}s)")
     slide_iv = [(s, e) for _, s, e in slide_events]
 
     from collections import Counter
@@ -344,6 +452,12 @@ def main(argv=None) -> int:
         for n in nums:
             if not paths[n]:
                 print(f"[warn] missing {label} asset #{n}", file=sys.stderr)
+    motion_paths = []
+    for k, (n, s, e) in enumerate(motion_events):
+        p_ = asset_for(pdir, "motion", n)
+        if not p_:
+            print(f"[warn] missing motion asset #{n}", file=sys.stderr)
+        motion_paths.append(p_)
     broll_paths = []
     for k, (n, s, e) in enumerate(broll_events):
         p = asset_for(pdir, "broll", n)
@@ -352,9 +466,9 @@ def main(argv=None) -> int:
         broll_paths.append(p)
 
     use_wipe = bool(slide_iv and any(slide_paths.values()))
-    punchin = os.environ.get("TAKUMI_PUNCHIN", "0") == "1" and len(kept) > 1   # 既定オフ（2026-09-29 本人）
-    zoom = float(os.environ.get("TAKUMI_PUNCHIN_ZOOM", "1.04"))
-    use_loudnorm = os.environ.get("TAKUMI_LOUDNORM", "1") != "0"
+    punchin = _env("PUNCHIN", "0") == "1" and len(kept) > 1   # 既定オフ（アバターの倍率は固定）
+    zoom = float(_env("PUNCHIN_ZOOM", "1.04"))
+    use_loudnorm = _env("LOUDNORM", "1") != "0"
 
     inputs = ["-i", str(video)]
     idx: dict[str, int] = {"video": 0}
@@ -371,6 +485,17 @@ def main(argv=None) -> int:
     for n in board_nums:
         if board_paths[n]:
             inputs += ["-loop", "1", "-i", str(board_paths[n])]; idx_board[n] = nxt; nxt += 1
+    # モーション: 全画面静止画＋パン（拡大せず scale で余白を作り crop 座標を時間式で動かす。zoompan はカクつくので使わない）
+    MOTION_H = int(_env("MOTION_H", "1188"))
+    _dirs = [int(x) for x in _env("MOTION_DIRS", "0,1,2,3").split(",") if x.strip()]
+    motion_modes = [_dirs[k % len(_dirs)] for k in range(len(motion_events))]
+    idx_motion = []
+    for k, (pth, (n, s, e)) in enumerate(zip(motion_paths, motion_events)):
+        if not pth:
+            idx_motion.append(None); continue
+        inputs += ["-threads", "1", "-framerate", f"{fps:g}", "-loop", "1",
+                   "-t", f"{max(e - s, 0.1):.4f}", "-i", str(pth)]
+        idx_motion.append(nxt); nxt += 1
     idx_broll = []
     for k, p in enumerate(broll_paths):
         if p:
@@ -384,10 +509,12 @@ def main(argv=None) -> int:
         inputs += ["-loop", "1", "-i", str(wborder)]; idx["wborder"] = nxt; nxt += 1
     for i, hp in enumerate(hpng):
         inputs += ["-loop", "1", "-i", str(hp["path"])]; idx[f"h{i}"] = nxt; nxt += 1
+    if side:
+        inputs += ["-loop", "1", "-i", str(side["path"])]; idx["side"] = nxt; nxt += 1
     if banner:
         inputs += ["-loop", "1", "-i", str(banner["path"])]; idx["banner"] = nxt; nxt += 1
-        # 表示区間 = 全画面素材（スライド/Bロール）が出ていない時間帯
-        _fs = sorted(slide_iv + [(s_, e_) for _, s_, e_ in broll_events])
+        # 表示区間 = 全画面素材（スライド/モーション/Bロール）が出ていない時間帯
+        _fs = sorted(slide_iv + [(s_, e_) for _, s_, e_ in motion_events] + [(s_, e_) for _, s_, e_ in broll_events])
         _mg = []
         for s_, e_ in _fs:
             if _mg and s_ <= _mg[-1][1]:
@@ -488,7 +615,7 @@ def main(argv=None) -> int:
         else:
             fc.append(base + f"[pc{n}base]")
             fc.append(f"[pc{n}base]split={k}" + "".join(f"[pc{n}_{j}]" for j in range(k)))
-    board_scale = float(os.environ.get("TAKUMI_BOARD_SCALE", "0.52"))
+    board_scale = float(_env("BOARD_SCALE", "0.52"))
     for n in board_nums:
         if n not in idx_board:
             continue
@@ -499,6 +626,25 @@ def main(argv=None) -> int:
         else:
             fc.append(base + f"[bd{n}base]")
             fc.append(f"[bd{n}base]split={k}" + "".join(f"[bd{n}_{j}]" for j in range(k)))
+    # モーション: 向きは4種を循環（左右・右左・上下・下上）。続けて置いても同じ動きにならない
+    for k, (mi, (n, s, e)) in enumerate(zip(idx_motion, motion_events)):
+        if mi is None:
+            continue
+        d = max(e - s, 0.1)
+        dx, dy = f"(iw-{W})", f"(ih-{H})"
+        prog = f"min(t/{d:.4f}\\,1)"
+        mode = motion_modes[k]
+        if mode == 0:      # 左 → 右
+            x, y = f"{dx}*{prog}", f"({dy})/2"
+        elif mode == 1:    # 右 → 左
+            x, y = f"{dx}*(1-{prog})", f"({dy})/2"
+        elif mode == 2:    # 上 → 下
+            x, y = f"({dx})/2", f"{dy}*{prog}"
+        else:              # 下 → 上
+            x, y = f"({dx})/2", f"{dy}*(1-{prog})"
+        fc.append(f"[{mi}:v]scale=-2:{MOTION_H}:force_original_aspect_ratio=increase,"
+                  f"crop={W}:{H}:{x}:{y},setsar=1,fps={fps:g},"
+                  f"trim=duration={d:.4f},setpts=PTS-STARTPTS+{esc(s)}/TB[mo{k}]")
     for k, (bi, (n, s, e)) in enumerate(zip(idx_broll, broll_events)):
         if bi is None:
             continue
@@ -523,13 +669,17 @@ def main(argv=None) -> int:
         lbl = f"[pc{n}_{pic_take[n]}]"; pic_take[n] += 1
         cur = chain(cur, lbl, en_between(s, e), "60:(H-h)/2")
     board_take = {n: 0 for n in board_nums}
-    bx = int(os.environ.get("TAKUMI_BOARD_X", "490"))
-    by = int(os.environ.get("TAKUMI_BOARD_Y", "540"))
+    bx = int(_env("BOARD_X", "490"))
+    by = int(_env("BOARD_Y", "540"))
     for n, s, e in board_events:
         if n not in idx_board:
             continue
         lbl = f"[bd{n}_{board_take[n]}]"; board_take[n] += 1
         cur = chain(cur, lbl, en_between(s, e), f"{bx}-overlay_w/2:{by}-overlay_h/2")
+    for k, (mi, (n, s, e)) in enumerate(zip(idx_motion, motion_events)):
+        if mi is None:
+            continue
+        cur = chain(cur, f"[mo{k}]", en_between(s, e), "0:0")
     for k, (bi, (n, s, e)) in enumerate(zip(idx_broll, broll_events)):
         if bi is None:
             continue
@@ -538,12 +688,16 @@ def main(argv=None) -> int:
         if not hp["intervals"]:
             continue
         expr = "+".join(en_between(s, e) for s, e in hp["intervals"])
-        cur = chain(cur, f"[{idx[f'h{i}']}:v]", expr, "40:40")
+        cur = chain(cur, f"[{idx[f'h{i}']}:v]", expr, os.environ.get("CLBS_HEADING_POS", "40:40"))
+
+    if side and side["intervals"]:
+        cur = chain(cur, f"[{idx['side']}:v]", "+".join(en_between(a_, b_) for a_, b_ in side["intervals"]),
+                    f"{side['x']}:{side['y']}")
 
     # ---- LINEバナー（右上・全画面素材中は非表示）----
     if banner and banner.get("intervals"):
         expr = "+".join(en_between(s_, e_) for s_, e_ in banner["intervals"])
-        cur = chain(cur, f"[{idx['banner']}:v]", expr, "W-w-30:24")
+        cur = chain(cur, f"[{idx['banner']}:v]", expr, os.environ.get("CLBS_BANNER_POS", "W-w-30:24"))
 
     # ---- テロップ焼き込み ----
     ass_path = str(ass).replace("\\", "/").replace(":", r"\:")
@@ -562,7 +716,14 @@ def main(argv=None) -> int:
     else:
         venc = ["-c:v", "libx264", "-preset", preset, "-crf", crf]
     r_out = str(int(round(fps))) if abs(fps - round(fps)) < 0.01 else f"{fps:.5f}"
-    cmd = [ff(), "-y", *inputs, "-filter_complex_script", str(graph),
+    # ffmpeg 9 で -filter_complex_script が廃止（8で非推奨）。9以降は -/filter_complex を使う
+    try:
+        _ver = subprocess.run([ff(), "-version"], capture_output=True, text=True).stdout
+        _major = int(re.search(r"ffmpeg version (\d+)", _ver).group(1))
+    except Exception:
+        _major = 0
+    _fcs = ["-/filter_complex", str(graph)] if _major >= 9 else ["-filter_complex_script", str(graph)]
+    cmd = [ff(), "-y", *inputs, *_fcs,
            "-map", "[vout]", "-map", "[aout]",
            "-r", r_out, *venc,
            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"]
@@ -572,6 +733,7 @@ def main(argv=None) -> int:
     print(f"[render] fps={fps:g} chunks={len(kept)} punchin={'on' if punchin else 'off'} "
           f"loudnorm={'on' if ln else 'off'} headings={len(hpng)} caps={len(caps)}")
     proc = subprocess.run(cmd, text=True, capture_output=True)
+    (pdir / "_ffmpeg_stderr.log").write_text(proc.stderr, encoding="utf-8")
     if proc.returncode != 0:
         print("FFMPEG ERROR (tail):", file=sys.stderr)
         print("\n".join(proc.stderr.splitlines()[-25:]), file=sys.stderr)
